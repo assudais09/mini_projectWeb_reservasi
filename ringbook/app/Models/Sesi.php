@@ -77,4 +77,18 @@ class Sesi extends Model
     {
         return \Carbon\Carbon::parse($this->tanggal->format('Y-m-d') . ' ' . $this->jam_selesai);
     }
+
+    /** Label deskriptif sesi berdasarkan jam mulai */
+    public function labelSesi(): string
+    {
+        $jam = (int) substr($this->jam_mulai, 0, 2);
+
+        return match (true) {
+            $jam < 10 => 'Sesi Pagi (Morning Session)',
+            $jam < 12 => 'Sesi Jelang Siang',
+            $jam < 15 => 'Sesi Siang',
+            $jam < 18 => 'Sesi Sore (Afternoon Session)',
+            default => 'Sesi Malam (Evening Session)',
+        };
+    }
 }

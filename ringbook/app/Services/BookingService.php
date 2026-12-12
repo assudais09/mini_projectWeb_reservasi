@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Booking;
 use App\Models\Langganan;
 use App\Models\LogKuota;
 use App\Models\Paket;
@@ -172,5 +173,165 @@ class BookingService
                 . 'Silakan pilih jadwal kelas lain yang tersedia di RingBook.'
             );
         }
+    }
+
+    /**
+     * Reservasi sesi kelas oleh member (FR-05 & NFR-03).
+     * Memakai transaksi + row locking pada baris sesi & langganan untuk mencegah
+     * booking melebihi kapasitas maupun kuota saat permintaan bersamaan.
+     *
+     * @return array{status: string, tawarkan_waitlist: bool, nomor_antrean: ?int, booking: ?Booking}
+     */
+    public function reservasi(User $user, Sesi $sesi): array
+    {
+        if (!$user->isMember()) {
+            throw new RuntimeException('Hanya member yang dapat melakukan reservasi kelas.');
+        }
+
+        return DB::transaction(function () use ($user, $sesi) {
+            // Kunci baris sesi (NFR-03)
+            $sesiTerkunci = Sesi::where('id', $sesi->id)->lockForUpdate()->firstOrFail();
+
+            if ($sesiTerkunci->status !== 'aktif') {
+                throw new RuntimeException('Sesi kelas ini sudah dibatalkan.');
+            }
+
+            if ($sesiTerkunci->waktuMulai()->lte(now())) {
+                throw new RuntimeException('Sesi kelas ini sudah dimulai atau telah berlalu.');
+            }
+
+            // Kunci langganan aktif milik user agar kuota aman dari race condition
+            $langganan = $user->langganan()
+                ->where('status', 'aktif')
+                ->whereDate('tanggal_berakhir', '>=', now()->toDateString())
+                ->latest('id')
+                ->lockForUpdate()
+                ->first();
+
+            if (!$langganan || !$langganan->aktif()) {
+                throw new RuntimeException('Langganan tidak aktif atau kuota habis.');
+            }
+
+            if (!$langganan->isUnlimited() && $langganan->kuotaTersedia() <= 0) {
+                throw new RuntimeException('Langganan tidak aktif atau kuota habis.');
+            }
+
+            // Tolak jika sudah punya booking aktif/waitlist di sesi yang sama
+            $sudahBooking = Booking::where('user_id', $user->id)
+                ->where('sesi_id', $sesiTerkunci->id)
+                ->whereIn('status', ['terdaftar', 'menunggu_konfirmasi', 'waitlist', 'hadir'])
+                ->exists();
+
+            if ($sudahBooking) {
+                throw new RuntimeException('Anda sudah memiliki booking atau berada di daftar tunggu sesi ini.');
+            }
+
+            // Jika sesi penuh → jangan buat booking, tawarkan waitlist dengan nomor antrean
+            if ($sesiTerkunci->penuh()) {
+                $antreanTerakhir = (int) $sesiTerkunci->booking()
+                    ->where('status', 'waitlist')
+                    ->max('nomor_antrean');
+
+                return [
+                    'status' => 'sesi_penuh',
+                    'tawarkan_waitlist' => true,
+                    'nomor_antrean' => $antreanTerakhir + 1,
+                    'booking' => null,
+                ];
+            }
+
+            // Slot tersedia → buat booking terdaftar, tahan 1 kuota, terbitkan QR unik
+            $booking = new Booking([
+                'user_id' => $user->id,
+                'sesi_id' => $sesiTerkunci->id,
+                'langganan_id' => $langganan->id,
+                'status' => 'terdaftar',
+                'jumlah_reschedule' => 0,
+            ]);
+            $booking->terbitkanQR();
+            $booking->save();
+
+            // Catat di log_kuota (NFR-06), kecuali paket Unlimited
+            if (!$langganan->isUnlimited()) {
+                LogKuota::create([
+                    'langganan_id' => $langganan->id,
+                    'booking_id' => $booking->id,
+                    'dicatat_oleh' => $user->id,
+                    'jenis' => 'ditahan',
+                    'waktu' => now(),
+                ]);
+            }
+
+            return [
+                'status' => 'berhasil',
+                'tawarkan_waitlist' => false,
+                'nomor_antrean' => null,
+                'booking' => $booking,
+            ];
+        });
+    }
+
+    /**
+     * Daftarkan member ke daftar tunggu (waitlist) saat sesi penuh (FR-08).
+     * Waitlist tidak menahan kuota dan belum menerbitkan QR sampai dikonfirmasi.
+     */
+    public function masukWaitlist(User $user, Sesi $sesi): Booking
+    {
+        if (!$user->isMember()) {
+            throw new RuntimeException('Hanya member yang dapat masuk daftar tunggu.');
+        }
+
+        return DB::transaction(function () use ($user, $sesi) {
+            $sesiTerkunci = Sesi::where('id', $sesi->id)->lockForUpdate()->firstOrFail();
+
+            if ($sesiTerkunci->status !== 'aktif') {
+                throw new RuntimeException('Sesi kelas ini sudah dibatalkan.');
+            }
+
+            if ($sesiTerkunci->waktuMulai()->lte(now())) {
+                throw new RuntimeException('Sesi kelas ini sudah dimulai atau telah berlalu.');
+            }
+
+            $langganan = $user->langganan()
+                ->where('status', 'aktif')
+                ->whereDate('tanggal_berakhir', '>=', now()->toDateString())
+                ->latest('id')
+                ->lockForUpdate()
+                ->first();
+
+            if (!$langganan || !$langganan->aktif()) {
+                throw new RuntimeException('Langganan tidak aktif atau sudah berakhir.');
+            }
+
+            if (!$langganan->isUnlimited() && $langganan->kuotaTersedia() <= 0) {
+                throw new RuntimeException('Kuota tersedia Anda habis, tidak dapat masuk waitlist.');
+            }
+
+            $sudahBooking = Booking::where('user_id', $user->id)
+                ->where('sesi_id', $sesiTerkunci->id)
+                ->whereIn('status', ['terdaftar', 'menunggu_konfirmasi', 'waitlist', 'hadir'])
+                ->exists();
+
+            if ($sudahBooking) {
+                throw new RuntimeException('Anda sudah terdaftar atau berada di waitlist sesi ini.');
+            }
+
+            if (!$sesiTerkunci->penuh()) {
+                throw new RuntimeException('Slot sesi ini masih tersedia! Silakan langsung lakukan Booking.');
+            }
+
+            $antreanTerakhir = (int) $sesiTerkunci->booking()
+                ->where('status', 'waitlist')
+                ->max('nomor_antrean');
+
+            return Booking::create([
+                'user_id' => $user->id,
+                'sesi_id' => $sesiTerkunci->id,
+                'langganan_id' => $langganan->id,
+                'status' => 'waitlist',
+                'nomor_antrean' => $antreanTerakhir + 1,
+                'jumlah_reschedule' => 0,
+            ]);
+        });
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\QrCodeGenerator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
@@ -66,11 +67,23 @@ class Booking extends Model
     // ── Method domain (§10 SPEC) ──
 
     /**
-     * Terbitkan kode QR unik: format "RB-{random}".
+     * Terbitkan kode QR unik: format "RB-XXXXX-XXX".
      */
     public function terbitkanQR(): void
     {
-        $this->kode_qr = 'RB-' . strtoupper(Str::random(8));
+        $this->kode_qr = 'RB-' . strtoupper(Str::random(5)) . '-' . strtoupper(Str::random(3));
+    }
+
+    /**
+     * Hasilkan markup SVG QR code di sisi server dari kode_qr booking.
+     */
+    public function svgQrCode(int $ukuran = 100): string
+    {
+        if (!$this->kode_qr) {
+            return '';
+        }
+
+        return app(QrCodeGenerator::class)->toSvg($this->kode_qr, $ukuran);
     }
 
     /**

@@ -15,6 +15,8 @@ use App\Http\Controllers\Admin\LanggananController;
 use App\Http\Controllers\Admin\PaketController;
 use App\Http\Controllers\Admin\SesiController;
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\Member\BookingController as MemberBookingController;
+use App\Http\Controllers\Member\JadwalController as MemberJadwalController;
 use Illuminate\Support\Facades\Route;
 
 // ══════════════════════════════════════════
@@ -47,13 +49,10 @@ Route::middleware('auth')->group(function () {
 //  MEMBER
 // ══════════════════════════════════════════
 Route::middleware(['auth', 'cek.role:member'])->prefix('member')->group(function () {
-    Route::get('/jadwal', function () {
-        return view('member.jadwal');
-    })->name('member.jadwal');
-
-    Route::get('/booking', function () {
-        return view('member.booking');
-    })->name('member.booking');
+    Route::get('/jadwal', [MemberJadwalController::class, 'index'])->name('member.jadwal');
+    Route::get('/booking', [MemberBookingController::class, 'index'])->name('member.booking');
+    Route::post('/sesi/{sesi}/reservasi', [MemberBookingController::class, 'reservasi'])->name('member.sesi.reservasi');
+    Route::post('/sesi/{sesi}/waitlist', [MemberBookingController::class, 'masukWaitlist'])->name('member.sesi.waitlist');
 });
 
 // ══════════════════════════════════════════
