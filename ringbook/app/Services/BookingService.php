@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Booking;
+use App\Models\Kehadiran;
 use App\Models\Langganan;
 use App\Models\LogKuota;
 use App\Models\Paket;
@@ -333,5 +334,682 @@ class BookingService
                 'jumlah_reschedule' => 0,
             ]);
         });
+    }
+
+    /**
+     * Pembatalan booking oleh member (FR-06, NFR-06, Keputusan #5).
+     * - ≥ 3 jam sebelum sesi: status 'batal', kuota ditahan dikembalikan (tidak kurangi sisa_kuota),
+     *   dicatat di log_kuota sebagai 'dikembalikan'.
+     * - < 3 jam sebelum sesi: status 'batal', kuota hangus (sisa_kuota berkurang 1),
+     *   dicatat di log_kuota sebagai 'hangus', dan cek pengingat sisa kuota tinggal 1.
+     * - Waitlist ('Tinggalkan Antrean'): status 'batal', tanpa mengubah kuota/log_kuota.
+     */
+    public function batalkan(User $user, Booking $booking): array
+    {
+        if ($booking->user_id !== $user->id) {
+            throw new RuntimeException('Anda tidak berhak membatalkan booking ini.');
+        }
+
+        $kirimNotifKuotaSatu = false;
+        $langgananNotif = null;
+        $kuotaDikembalikan = null;
+        $sesiTerbuka = null;
+
+        DB::transaction(function () use (
+            $user,
+            $booking,
+            &$kirimNotifKuotaSatu,
+            &$langgananNotif,
+            &$kuotaDikembalikan,
+            &$sesiTerbuka
+        ) {
+            $bookingTerkunci = Booking::where('id', $booking->id)->lockForUpdate()->firstOrFail();
+
+            if (!in_array($bookingTerkunci->status, ['terdaftar', 'menunggu_konfirmasi', 'waitlist'])) {
+                throw new RuntimeException('Booking ini sudah dibatalkan atau telah selesai.');
+            }
+
+            $sesiTerkunci = Sesi::where('id', $bookingTerkunci->sesi_id)->lockForUpdate()->firstOrFail();
+
+            if ($sesiTerkunci->waktuMulai()->lte(now())) {
+                throw new RuntimeException('Sesi kelas sudah dimulai atau berlalu, booking tidak dapat dibatalkan.');
+            }
+
+            $statusSebelumnya = $bookingTerkunci->status;
+
+            // Jika batal dari waitlist: cukup ubah status ke batal tanpa mengubah kuota
+            if ($statusSebelumnya === 'waitlist') {
+                $bookingTerkunci->update([
+                    'status' => 'batal',
+                    'nomor_antrean' => null,
+                    'batas_konfirmasi' => null,
+                ]);
+                return;
+            }
+
+            $langganan = Langganan::where('id', $bookingTerkunci->langganan_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Cek batas waktu minimal 3 jam sebelum sesi dimulai (tepat 3 jam = memenuhi)
+            $batasPengembalian = $sesiTerkunci->waktuMulai()->subHours(3);
+            $kuotaDikembalikan = now()->lte($batasPengembalian);
+
+            $bookingTerkunci->update([
+                'status' => 'batal',
+                'batas_konfirmasi' => null,
+            ]);
+
+            if (!$langganan->isUnlimited()) {
+                if ($kuotaDikembalikan) {
+                    LogKuota::create([
+                        'langganan_id' => $langganan->id,
+                        'booking_id' => $bookingTerkunci->id,
+                        'dicatat_oleh' => $user->id,
+                        'jenis' => 'dikembalikan',
+                        'waktu' => now(),
+                    ]);
+                } else {
+                    // Batal < 3 jam → kuota hangus
+                    $langganan->hanguskanKuota();
+                    LogKuota::create([
+                        'langganan_id' => $langganan->id,
+                        'booking_id' => $bookingTerkunci->id,
+                        'dicatat_oleh' => $user->id,
+                        'jenis' => 'hangus',
+                        'waktu' => now(),
+                    ]);
+
+                    // Cek pengingat sisa kuota tinggal 1 (Keputusan #5)
+                    $langganan->refresh();
+                    if ($langganan->sisa_kuota === 1 && !$langganan->notif_kuota_satu_terkirim) {
+                        $langganan->update(['notif_kuota_satu_terkirim' => true]);
+                        $kirimNotifKuotaSatu = true;
+                        $langgananNotif = $langganan;
+                    }
+                }
+            }
+
+            $sesiTerbuka = $sesiTerkunci;
+        });
+
+        if ($kirimNotifKuotaSatu && $langgananNotif) {
+            $this->kirimPengingatKuotaTinggalSatu($user, $langgananNotif);
+        }
+
+        // Promosikan antrean waitlist berikutnya jika slot terbuka dan belum H-1 jam
+        if ($sesiTerbuka) {
+            $this->naikkanWaitlist($sesiTerbuka);
+        }
+
+        return [
+            'kuota_dikembalikan' => $kuotaDikembalikan,
+        ];
+    }
+
+    /**
+     * Pindah jadwal (reschedule) booking ke sesi lain (FR-07).
+     * Syarat:
+     * - Hanya booking berstatus 'terdaftar' milik user
+     * - Minimal 6 jam sebelum sesi asal dimulai
+     * - Maksimal 1 kali per booking (jumlah_reschedule < 1)
+     * - Sesi tujuan aktif, belum mulai, berbeda dari sesi asal, dan punya slot kosong
+     * - Tanpa tambahan pemakaian kuota (booking tetap satu)
+     */
+    public function reschedule(User $user, Booking $booking, Sesi $sesiTujuan): Booking
+    {
+        if ($booking->user_id !== $user->id) {
+            throw new RuntimeException('Anda tidak berhak mengubah jadwal booking ini.');
+        }
+
+        if ($booking->sesi_id === $sesiTujuan->id) {
+            throw new RuntimeException('Sesi tujuan harus berbeda dengan sesi saat ini.');
+        }
+
+        $sesiAsalUntukWaitlist = null;
+
+        $hasilBooking = DB::transaction(function () use ($user, $booking, $sesiTujuan, &$sesiAsalUntukWaitlist) {
+            $bookingTerkunci = Booking::where('id', $booking->id)->lockForUpdate()->firstOrFail();
+
+            if ($bookingTerkunci->status !== 'terdaftar') {
+                throw new RuntimeException('Hanya booking berstatus terdaftar yang dapat di-reschedule.');
+            }
+
+            if (!$bookingTerkunci->bisaReschedule()) {
+                throw new RuntimeException('Booking ini sudah pernah di-reschedule (maksimal 1 kali per booking).');
+            }
+
+            $langganan = Langganan::find($bookingTerkunci->langganan_id);
+            if (!$langganan || !$langganan->aktif()) {
+                throw new RuntimeException('Langganan Anda sudah tidak aktif.');
+            }
+
+            // Kunci dua baris sesi dengan urutan ID menaik untuk mencegah deadlock
+            $idPertama = min($bookingTerkunci->sesi_id, $sesiTujuan->id);
+            $idKedua = max($bookingTerkunci->sesi_id, $sesiTujuan->id);
+            $sesiMap = Sesi::whereIn('id', [$idPertama, $idKedua])
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $sesiAsal = $sesiMap->get($bookingTerkunci->sesi_id);
+            $sesiTujuanTerkunci = $sesiMap->get($sesiTujuan->id);
+
+            if (!$sesiAsal || !$sesiTujuanTerkunci) {
+                throw new RuntimeException('Data sesi tidak ditemukan.');
+            }
+
+            // Cek minimal 6 jam sebelum sesi asal (tepat 6 jam = memenuhi)
+            $batasReschedule = $sesiAsal->waktuMulai()->subHours(6);
+            if (now()->gt($batasReschedule)) {
+                throw new RuntimeException('Reschedule minimal dilakukan 6 jam sebelum sesi asal dimulai.');
+            }
+
+            // Validasi sesi tujuan
+            if ($sesiTujuanTerkunci->status !== 'aktif') {
+                throw new RuntimeException('Sesi tujuan telah dibatalkan.');
+            }
+
+            if ($sesiTujuanTerkunci->waktuMulai()->lte(now())) {
+                throw new RuntimeException('Sesi tujuan sudah dimulai atau telah berlalu.');
+            }
+
+            if ($sesiTujuanTerkunci->penuh()) {
+                throw new RuntimeException('Sesi tujuan sudah penuh, tidak ada slot kosong.');
+            }
+
+            $sudahAdaDiTujuan = Booking::where('user_id', $user->id)
+                ->where('sesi_id', $sesiTujuanTerkunci->id)
+                ->whereIn('status', ['terdaftar', 'menunggu_konfirmasi', 'waitlist', 'hadir'])
+                ->exists();
+
+            if ($sudahAdaDiTujuan) {
+                throw new RuntimeException('Anda sudah memiliki booking atau antrean pada sesi tujuan tersebut.');
+            }
+
+            $bookingTerkunci->update([
+                'sesi_id' => $sesiTujuanTerkunci->id,
+                'jumlah_reschedule' => $bookingTerkunci->jumlah_reschedule + 1,
+            ]);
+
+            $sesiAsalUntukWaitlist = $sesiAsal;
+
+            return $bookingTerkunci->fresh();
+        });
+
+        // Slot di sesi asal terbuka → promosikan antrean waitlist berikutnya bila memenuhi syarat
+        if ($sesiAsalUntukWaitlist) {
+            $this->naikkanWaitlist($sesiAsalUntukWaitlist);
+        }
+
+        return $hasilBooking;
+    }
+
+    /**
+     * Promosikan member pertama di waitlist yang kuotanya tersedia (FR-08 & FR-11c).
+     * Aturan:
+     * - Promosi dihentikan 1 jam sebelum sesi dimulai.
+     * - Melewati member yang langganannya tidak aktif atau kuotanya habis.
+     * - Member yang naik berubah ke status 'menunggu_konfirmasi' dengan batas 30 menit,
+     *   1 kuotanya ditahan (dicatat di log_kuota sebagai sistem), dan email dikirim.
+     */
+    public function naikkanWaitlist(Sesi $sesi): ?Booking
+    {
+        $dipromosikan = null;
+
+        DB::transaction(function () use ($sesi, &$dipromosikan) {
+            $sesiTerkunci = Sesi::with('pelatih')->where('id', $sesi->id)->lockForUpdate()->first();
+
+            if (!$sesiTerkunci || $sesiTerkunci->status !== 'aktif') {
+                return;
+            }
+
+            // Promosi waitlist dihentikan 1 jam sebelum sesi dimulai
+            if (now()->gte($sesiTerkunci->waktuMulai()->subHour())) {
+                return;
+            }
+
+            if ($sesiTerkunci->penuh()) {
+                return;
+            }
+
+            $antreanWaitlist = $sesiTerkunci->booking()
+                ->with('user')
+                ->where('status', 'waitlist')
+                ->orderBy('nomor_antrean')
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            foreach ($antreanWaitlist as $kandidat) {
+                $langganan = Langganan::where('id', $kandidat->langganan_id)
+                    ->lockForUpdate()
+                    ->first();
+
+                // Jika langganan tidak aktif atau kuota tersedia 0 → lewati kandidat ini (Skenario #9)
+                if (!$langganan || !$langganan->aktif()) {
+                    continue;
+                }
+
+                if (!$langganan->isUnlimited() && $langganan->kuotaTersedia() <= 0) {
+                    continue;
+                }
+
+                $kandidat->update([
+                    'status' => 'menunggu_konfirmasi',
+                    'nomor_antrean' => null,
+                    'batas_konfirmasi' => now()->addMinutes(30),
+                ]);
+
+                if (!$langganan->isUnlimited()) {
+                    LogKuota::create([
+                        'langganan_id' => $langganan->id,
+                        'booking_id' => $kandidat->id,
+                        'dicatat_oleh' => null, // otomatis oleh sistem
+                        'jenis' => 'ditahan',
+                        'waktu' => now(),
+                    ]);
+                }
+
+                $kandidat->setRelation('sesi', $sesiTerkunci);
+                $dipromosikan = $kandidat;
+                break;
+            }
+        });
+
+        if ($dipromosikan) {
+            $sesiInfo = $dipromosikan->sesi;
+            $tanggal = $sesiInfo->tanggal->translatedFormat('j M Y');
+            $jam = substr($sesiInfo->jam_mulai, 0, 5) . ' - ' . substr($sesiInfo->jam_selesai, 0, 5) . ' WIB';
+            $batas = $dipromosikan->batas_konfirmasi->format('H:i');
+
+            $this->notifikasi->kirim(
+                $dipromosikan->user,
+                'Slot Kelas Tersedia! Konfirmasi dalam 30 Menit',
+                "Kabar baik! Ada slot kosong pada sesi kelas yang Anda tunggu:\n"
+                . "Jadwal: {$tanggal} pukul {$jam}\n"
+                . "Pelatih: {$sesiInfo->pelatih->nama}\n\n"
+                . "Silakan buka menu Booking Saya dan tekan tombol \"Konfirmasi Slot\" sebelum pukul {$batas} WIB (batas 30 menit).\n"
+                . 'Jika tidak dikonfirmasi tepat waktu, slot akan dialihkan ke member berikutnya.'
+            );
+        }
+
+        return $dipromosikan;
+    }
+
+    /**
+     * Member mengonfirmasi slot waitlist yang dipromosikan dalam batas waktu 30 menit (FR-08).
+     * Mengubah status menjadi 'terdaftar' dan menerbitkan kode QR check-in.
+     */
+    public function konfirmasiWaitlist(User $user, Booking $booking): Booking
+    {
+        if ($booking->user_id !== $user->id) {
+            throw new RuntimeException('Anda tidak berhak mengonfirmasi booking ini.');
+        }
+
+        return DB::transaction(function () use ($booking) {
+            $bookingTerkunci = Booking::where('id', $booking->id)->lockForUpdate()->firstOrFail();
+
+            if ($bookingTerkunci->status !== 'menunggu_konfirmasi') {
+                throw new RuntimeException('Booking ini tidak berada dalam status menunggu konfirmasi.');
+            }
+
+            if (!$bookingTerkunci->batas_konfirmasi || now()->gt($bookingTerkunci->batas_konfirmasi)) {
+                throw new RuntimeException('Batas waktu konfirmasi 30 menit telah berakhir.');
+            }
+
+            $sesi = Sesi::where('id', $bookingTerkunci->sesi_id)->lockForUpdate()->firstOrFail();
+            if ($sesi->status !== 'aktif' || $sesi->waktuMulai()->lte(now())) {
+                throw new RuntimeException('Sesi kelas tidak aktif atau sudah dimulai.');
+            }
+
+            $bookingTerkunci->status = 'terdaftar';
+            $bookingTerkunci->batas_konfirmasi = null;
+            $bookingTerkunci->terbitkanQR();
+            $bookingTerkunci->save();
+
+            return $bookingTerkunci->fresh();
+        });
+    }
+
+    /**
+     * Proses booking 'menunggu_konfirmasi' yang melewati batas 30 menit (FR-08, NFR-05, Keputusan #3).
+     * Booking berubah menjadi 'batal', kuota ditahan dilepas tanpa penalti (dicatat sistem),
+     * dan slot langsung ditawarkan ke antrean berikutnya.
+     */
+    public function prosesWaitlistKedaluwarsa(): int
+    {
+        $kandidatIds = Booking::where('status', 'menunggu_konfirmasi')
+            ->where('batas_konfirmasi', '<', now())
+            ->pluck('id');
+
+        $sesiIdsUntukPromosi = [];
+        $jumlahDiproses = 0;
+
+        foreach ($kandidatIds as $bookingId) {
+            $sesiId = null;
+
+            DB::transaction(function () use ($bookingId, &$sesiId, &$jumlahDiproses) {
+                $bookingTerkunci = Booking::with('langganan')
+                    ->where('id', $bookingId)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (
+                    !$bookingTerkunci
+                    || $bookingTerkunci->status !== 'menunggu_konfirmasi'
+                    || !$bookingTerkunci->batas_konfirmasi
+                    || now()->lte($bookingTerkunci->batas_konfirmasi)
+                ) {
+                    return;
+                }
+
+                // Keputusan #3: booking berubah menjadi 'batal' (keluar dari antrean)
+                $bookingTerkunci->update([
+                    'status' => 'batal',
+                    'nomor_antrean' => null,
+                    'batas_konfirmasi' => null,
+                ]);
+
+                // Kuota yang sebelumnya ditahan dilepas tanpa penalti
+                if (!$bookingTerkunci->langganan->isUnlimited()) {
+                    LogKuota::create([
+                        'langganan_id' => $bookingTerkunci->langganan_id,
+                        'booking_id' => $bookingTerkunci->id,
+                        'dicatat_oleh' => null, // otomatis oleh sistem
+                        'jenis' => 'dikembalikan',
+                        'waktu' => now(),
+                    ]);
+                }
+
+                $sesiId = $bookingTerkunci->sesi_id;
+                $jumlahDiproses++;
+            });
+
+            if ($sesiId) {
+                $sesiIdsUntukPromosi[$sesiId] = true;
+            }
+        }
+
+        // Tawarkan slot yang dilepas ke antrean berikutnya
+        foreach (array_keys($sesiIdsUntukPromosi) as $sesiId) {
+            $sesi = Sesi::find($sesiId);
+            if ($sesi) {
+                $this->naikkanWaitlist($sesi);
+            }
+        }
+
+        return $jumlahDiproses;
+    }
+
+    /**
+     * Kirim email pengingat 1 jam sebelum sesi dimulai (FR-11a & NFR-05).
+     * Menggunakan atomic update pada notif_pengingat_terkirim agar tidak terkirim ganda.
+     */
+    public function kirimPengingatSesiSatuJam(): int
+    {
+        $sekarang = now();
+        $satuJamLagi = $sekarang->copy()->addHour();
+
+        $kandidatBooking = Booking::with(['user', 'sesi.pelatih'])
+            ->where('status', 'terdaftar')
+            ->where('notif_pengingat_terkirim', false)
+            ->whereHas('sesi', function ($q) use ($sekarang, $satuJamLagi) {
+                $q->where('status', 'aktif')
+                    ->whereDate('tanggal', '>=', $sekarang->toDateString())
+                    ->whereDate('tanggal', '<=', $satuJamLagi->toDateString());
+            })
+            ->get();
+
+        $jumlahTerkirim = 0;
+
+        foreach ($kandidatBooking as $booking) {
+            $waktuMulai = $booking->sesi->waktuMulai();
+
+            // Hanya sesi yang dimulai dalam <= 60 menit ke depan dan belum dimulai
+            if ($waktuMulai->lte($sekarang) || $waktuMulai->gt($satuJamLagi)) {
+                continue;
+            }
+
+            $berhasilTandai = Booking::where('id', $booking->id)
+                ->where('notif_pengingat_terkirim', false)
+                ->update(['notif_pengingat_terkirim' => true]);
+
+            if ($berhasilTandai) {
+                $tanggal = $booking->sesi->tanggal->translatedFormat('j M Y');
+                $jam = substr($booking->sesi->jam_mulai, 0, 5) . ' - ' . substr($booking->sesi->jam_selesai, 0, 5) . ' WIB';
+
+                $this->notifikasi->kirim(
+                    $booking->user,
+                    'Pengingat Kelas Boxing 1 Jam Lagi',
+                    "Sesi kelas boxing Anda akan segera dimulai dalam kurang dari 1 jam:\n"
+                    . "Jadwal: {$tanggal} pukul {$jam}\n"
+                    . "Pelatih: {$booking->sesi->pelatih->nama}\n"
+                    . "Kode Tiket QR: {$booking->kode_qr}\n\n"
+                    . 'Harap hadir minimal 10 menit sebelum sesi dimulai dan tunjukkan QR code Anda ke pelatih.'
+                );
+                $jumlahTerkirim++;
+            }
+        }
+
+        return $jumlahTerkirim;
+    }
+
+    /**
+     * Check-in kehadiran member oleh pelatih via QR code atau tombol Hadir manual (FR-09).
+     * Mengubah status booking menjadi 'hadir', mencatat di tabel kehadiran,
+     * mengurangi sisa_kuota (ditahan -> terpakai), mencatat log_kuota,
+     * serta mengirim pengingat jika sisa_kuota turun menjadi tepat 1.
+     */
+    public function checkIn(
+        User $pelatih,
+        string|Booking $target,
+        string $metode = 'qr',
+        ?Sesi $sesiKonteks = null
+    ): Kehadiran {
+        if (!$pelatih->isPelatih()) {
+            throw new RuntimeException('Hanya pelatih yang dapat mencatat kehadiran peserta.');
+        }
+
+        if (!in_array($metode, ['qr', 'manual'])) {
+            throw new RuntimeException('Metode check-in tidak valid.');
+        }
+
+        $kirimNotifKuotaSatu = false;
+        $memberNotif = null;
+        $langgananNotif = null;
+
+        $kehadiran = DB::transaction(function () use (
+            $pelatih,
+            $target,
+            $metode,
+            $sesiKonteks,
+            &$kirimNotifKuotaSatu,
+            &$memberNotif,
+            &$langgananNotif
+        ) {
+            if ($target instanceof Booking) {
+                $booking = Booking::with('user')->where('id', $target->id)->lockForUpdate()->first();
+            } else {
+                $kode = trim($target);
+                $booking = $kode !== ''
+                    ? Booking::with('user')->where('kode_qr', $kode)->lockForUpdate()->first()
+                    : null;
+            }
+
+            if (!$booking) {
+                throw new RuntimeException('QR tidak valid: booking tidak ditemukan.');
+            }
+
+            if ($sesiKonteks !== null && $booking->sesi_id !== $sesiKonteks->id) {
+                throw new RuntimeException('QR tidak valid: booking bukan milik sesi yang dipilih.');
+            }
+
+            $sesi = Sesi::where('id', $booking->sesi_id)->lockForUpdate()->firstOrFail();
+
+            if ($sesi->pelatih_id !== $pelatih->id) {
+                throw new RuntimeException('Anda bukan pelatih pengampu untuk sesi kelas ini.');
+            }
+
+            if ($sesi->status !== 'aktif') {
+                throw new RuntimeException('Check-in ditolak: sesi kelas telah dibatalkan.');
+            }
+
+            // Skenario #12 SPEC: QR bukan hari sesi -> ditolak
+            if (!$sesi->tanggal->isSameDay(now())) {
+                throw new RuntimeException('QR tidak valid: bukan sesi hari ini.');
+            }
+
+            // Edge case #4 SPEC: QR dipindai dua kali -> check-in kedua ditolak
+            if ($booking->status === 'hadir') {
+                throw new RuntimeException('Member sudah melakukan check-in sebelumnya.');
+            }
+
+            if ($booking->status !== 'terdaftar') {
+                throw new RuntimeException('Check-in ditolak: booking berstatus ' . $booking->status . '.');
+            }
+
+            $langganan = Langganan::where('id', $booking->langganan_id)->lockForUpdate()->firstOrFail();
+
+            $booking->update(['status' => 'hadir']);
+
+            $kehadiran = Kehadiran::catat($booking->id, $pelatih->id, $metode);
+
+            if (!$langganan->isUnlimited()) {
+                // Kuota berubah dari ditahan -> terpakai (sisa_kuota berkurang 1)
+                $langganan->pakaiKuota();
+
+                LogKuota::create([
+                    'langganan_id' => $langganan->id,
+                    'booking_id' => $booking->id,
+                    'dicatat_oleh' => $pelatih->id,
+                    'jenis' => 'terpakai',
+                    'waktu' => now(),
+                ]);
+
+                $langganan->refresh();
+                if ($langganan->sisa_kuota === 1 && !$langganan->notif_kuota_satu_terkirim) {
+                    $langganan->update(['notif_kuota_satu_terkirim' => true]);
+                    $kirimNotifKuotaSatu = true;
+                    $memberNotif = $booking->user;
+                    $langgananNotif = $langganan;
+                }
+            }
+
+            return $kehadiran;
+        });
+
+        if ($kirimNotifKuotaSatu && $memberNotif && $langgananNotif) {
+            $this->kirimPengingatKuotaTinggalSatu($memberNotif, $langgananNotif);
+        }
+
+        return $kehadiran;
+    }
+
+    /**
+     * Tandai no-show otomatis untuk semua booking 'terdaftar' tanpa check-in
+     * pada sesi yang telah berakhir (FR-10, Keputusan #1 & #5).
+     * Kuota ditahan menjadi hangus (sisa_kuota berkurang 1, dicatat di log_kuota oleh sistem).
+     */
+    public function tandaiNoShow(): int
+    {
+        $sekarang = now();
+
+        $kandidatBookingIds = Booking::whereIn('status', ['terdaftar', 'menunggu_konfirmasi', 'waitlist'])
+            ->whereHas('sesi', function ($q) use ($sekarang) {
+                $q->where('status', 'aktif')
+                    ->whereDate('tanggal', '<=', $sekarang->toDateString());
+            })
+            ->with('sesi')
+            ->get()
+            ->filter(fn (Booking $b) => $b->sesi->waktuSelesai()->lte($sekarang))
+            ->pluck('id');
+
+        $jumlahNoShow = 0;
+        $daftarNotifKuotaSatu = [];
+
+        foreach ($kandidatBookingIds as $bookingId) {
+            DB::transaction(function () use ($bookingId, $sekarang, &$jumlahNoShow, &$daftarNotifKuotaSatu) {
+                $booking = Booking::with(['sesi', 'user'])->where('id', $bookingId)->lockForUpdate()->first();
+
+                if (!$booking || $booking->sesi->waktuSelesai()->gt($sekarang)) {
+                    return;
+                }
+
+                // Bersihkan sisa waitlist/menunggu_konfirmasi setelah sesi berakhir
+                if (in_array($booking->status, ['waitlist', 'menunggu_konfirmasi'])) {
+                    $menahan = $booking->status === 'menunggu_konfirmasi';
+                    $booking->update([
+                        'status' => 'batal',
+                        'nomor_antrean' => null,
+                        'batas_konfirmasi' => null,
+                    ]);
+                    if ($menahan) {
+                        $langganan = Langganan::where('id', $booking->langganan_id)->lockForUpdate()->first();
+                        if ($langganan && !$langganan->isUnlimited()) {
+                            LogKuota::create([
+                                'langganan_id' => $langganan->id,
+                                'booking_id' => $booking->id,
+                                'dicatat_oleh' => null,
+                                'jenis' => 'dikembalikan',
+                                'waktu' => $sekarang,
+                            ]);
+                        }
+                    }
+                    return;
+                }
+
+                if ($booking->status !== 'terdaftar') {
+                    return;
+                }
+
+                $booking->update(['status' => 'no_show']);
+                $jumlahNoShow++;
+
+                $langganan = Langganan::where('id', $booking->langganan_id)->lockForUpdate()->first();
+                if ($langganan && !$langganan->isUnlimited()) {
+                    $langganan->hanguskanKuota();
+
+                    LogKuota::create([
+                        'langganan_id' => $langganan->id,
+                        'booking_id' => $booking->id,
+                        'dicatat_oleh' => null, // otomatis oleh sistem
+                        'jenis' => 'hangus',
+                        'waktu' => $sekarang,
+                    ]);
+
+                    $langganan->refresh();
+                    if ($langganan->sisa_kuota === 1 && !$langganan->notif_kuota_satu_terkirim) {
+                        $langganan->update(['notif_kuota_satu_terkirim' => true]);
+                        $daftarNotifKuotaSatu[] = [
+                            'user' => $booking->user,
+                            'langganan' => $langganan,
+                        ];
+                    }
+                }
+            });
+        }
+
+        foreach ($daftarNotifKuotaSatu as $item) {
+            $this->kirimPengingatKuotaTinggalSatu($item['user'], $item['langganan']);
+        }
+
+        return $jumlahNoShow;
+    }
+
+    /**
+     * Kirim email pengingat saat sisa_kuota turun menjadi tepat 1 kunjungan (FR-11b & Keputusan #5).
+     */
+    protected function kirimPengingatKuotaTinggalSatu(User $user, Langganan $langganan): void
+    {
+        $langganan->loadMissing('paket');
+        $this->notifikasi->kirim(
+            $user,
+            'Pengingat: Sisa Kuota Langganan Tinggal 1 Kunjungan',
+            "Sisa kuota pada paket {$langganan->paket->nama} Anda saat ini tinggal 1 kunjungan (berlaku hingga "
+            . $langganan->tanggal_berakhir->translatedFormat('j M Y') . ").\n\n"
+            . 'Jika ingin memperpanjang paket langganan, silakan hubungi admin gym RingBook.'
+        );
     }
 }

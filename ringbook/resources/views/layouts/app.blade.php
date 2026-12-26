@@ -42,13 +42,13 @@
 
     {{-- Navigasi --}}
     @auth
-    <nav class="bg-white border-b border-gray-200 sticky top-0 z-50">
+    <nav class="print:hidden bg-white border-b border-gray-200 sticky top-0 z-50">
         <div class="max-w-7xl mx-auto px-4 sm:px-6">
-            <div class="flex justify-between items-center h-16">
+            <div class="flex justify-between items-center h-16 gap-2">
                 {{-- Logo --}}
-                <div class="flex items-center space-x-6">
-                    <a href="/" class="flex items-center space-x-2">
-                        <span class="text-xl font-bold text-gray-900">🥊 Ring<span class="text-red-600">Book</span></span>
+                <div class="flex items-center space-x-6 min-w-0">
+                    <a href="/" class="flex items-center space-x-2 shrink-0">
+                        <span class="text-lg sm:text-xl font-bold text-gray-900">🥊 Ring<span class="text-red-600">Book</span></span>
                     </a>
 
                     {{-- Menu navigasi sesuai role --}}
@@ -64,8 +64,12 @@
                             </a>
                         @elseif(auth()->user()->isPelatih())
                             <a href="{{ route('pelatih.sesi') }}"
-                               class="px-3 py-2 rounded-lg text-sm font-medium {{ request()->routeIs('pelatih.*') ? 'bg-gray-100 text-gray-900' : 'text-gray-600 hover:bg-gray-50' }}">
-                                Sesi Saya
+                               class="px-3 py-2 rounded-lg text-sm font-medium {{ request()->routeIs('pelatih.sesi*') ? 'bg-gray-100 text-gray-900' : 'text-gray-600 hover:bg-gray-50' }}">
+                                Check-In
+                            </a>
+                            <a href="{{ route('pelatih.jadwal') }}"
+                               class="px-3 py-2 rounded-lg text-sm font-medium {{ request()->routeIs('pelatih.jadwal*') ? 'bg-gray-100 text-gray-900' : 'text-gray-600 hover:bg-gray-50' }}">
+                                Jadwal & Peserta
                             </a>
                         @elseif(auth()->user()->isAdmin())
                             <a href="{{ route('admin.langganan.index') }}"
@@ -110,11 +114,11 @@
                         {{ auth()->user()->role }}
                     </span>
 
-                    <span class="text-sm font-medium text-gray-700">{{ auth()->user()->nama }}</span>
+                    <span class="text-xs sm:text-sm font-medium text-gray-700 max-w-[110px] sm:max-w-none truncate">{{ auth()->user()->nama }}</span>
 
-                    <form method="POST" action="{{ route('logout') }}">
+                    <form method="POST" action="{{ route('logout') }}" class="shrink-0">
                         @csrf
-                        <button type="submit" class="text-sm text-gray-500 hover:text-red-600">Keluar</button>
+                        <button type="submit" class="text-xs sm:text-sm text-gray-500 hover:text-red-600 whitespace-nowrap">Keluar</button>
                     </form>
                 </div>
             </div>
@@ -123,10 +127,11 @@
         {{-- Mobile menu --}}
         <div class="sm:hidden border-t border-gray-100 px-4 py-2 flex space-x-2 overflow-x-auto">
             @if(auth()->user()->isMember())
-                <a href="{{ route('member.jadwal') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('member.jadwal*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Jadwal</a>
-                <a href="{{ route('member.booking') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('member.booking*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Booking</a>
+                <a href="{{ route('member.jadwal') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('member.jadwal*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Jadwal Kelas</a>
+                <a href="{{ route('member.booking') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('member.booking*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Booking Saya</a>
             @elseif(auth()->user()->isPelatih())
-                <a href="{{ route('pelatih.sesi') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('pelatih.*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Sesi</a>
+                <a href="{{ route('pelatih.sesi') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('pelatih.sesi*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Check-In</a>
+                <a href="{{ route('pelatih.jadwal') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('pelatih.jadwal*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Jadwal & Peserta</a>
             @elseif(auth()->user()->isAdmin())
                 <a href="{{ route('admin.langganan.index') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('admin.langganan*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Langganan</a>
                 <a href="{{ route('admin.paket.index') }}" class="whitespace-nowrap px-3 py-1.5 rounded text-sm {{ request()->routeIs('admin.paket*') ? 'bg-gray-900 text-white' : 'text-gray-600' }}">Paket</a>
@@ -161,7 +166,7 @@
 
     {{-- Footer --}}
     @auth
-    <footer class="border-t border-gray-200 mt-12 py-6 text-center text-sm text-gray-500">
+    <footer class="print:hidden border-t border-gray-200 mt-12 py-6 text-center text-sm text-gray-500">
         <p><strong>RingBook</strong> · Sistem Reservasi & Manajemen Gym Tinju Modern</p>
         <p class="mt-1">© 2026 RingBook Indonesia. Hak cipta dilindungi undang-undang.</p>
     </footer>

@@ -27,6 +27,7 @@ class Booking extends Model
         'batas_konfirmasi',
         'kode_qr',
         'jumlah_reschedule',
+        'notif_pengingat_terkirim',
     ];
 
     protected function casts(): array
@@ -35,6 +36,7 @@ class Booking extends Model
             'nomor_antrean' => 'integer',
             'batas_konfirmasi' => 'datetime',
             'jumlah_reschedule' => 'integer',
+            'notif_pengingat_terkirim' => 'boolean',
         ];
     }
 

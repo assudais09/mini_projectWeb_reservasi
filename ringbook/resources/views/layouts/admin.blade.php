@@ -22,7 +22,7 @@
 
         {{-- Sidebar Gelap (sesuai mockup admin panel.png) --}}
         <aside id="adminSidebar"
-            class="fixed lg:static inset-y-0 left-0 z-50 w-64 bg-slate-900 text-white flex flex-col justify-between transform -translate-x-full lg:translate-x-0 transition-transform duration-200 shrink-0">
+            class="print:hidden fixed lg:static inset-y-0 left-0 z-50 w-64 bg-slate-900 text-white flex flex-col justify-between transform -translate-x-full lg:translate-x-0 transition-transform duration-200 shrink-0">
             <div>
                 {{-- Logo Admin Suite --}}
                 <div class="p-5 flex items-center space-x-3 border-b border-slate-800">
@@ -78,7 +78,7 @@
         {{-- Area Konten Utama --}}
         <div class="flex-1 flex flex-col min-w-0">
             {{-- Header Atas --}}
-            <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+            <header class="print:hidden bg-white border-b border-slate-200 sticky top-0 z-30">
                 <div class="px-4 sm:px-8 h-16 flex items-center justify-between gap-3">
                     <div class="flex items-center space-x-3 min-w-0">
                         <button type="button" onclick="toggleSidebar()"
@@ -141,7 +141,7 @@
                 @yield('content')
             </main>
 
-            <footer class="border-t border-slate-200 px-8 py-4 text-center text-xs text-slate-400">
+            <footer class="print:hidden border-t border-slate-200 px-8 py-4 text-center text-xs text-slate-400">
                 RingBook · Sistem Reservasi & Manajemen Gym Tinju Modern · © 2026 RingBook Indonesia
             </footer>
         </div>

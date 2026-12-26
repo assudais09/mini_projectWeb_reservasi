@@ -65,21 +65,46 @@ class BookingController extends Controller
             ->sortBy(fn ($b) => $b->sesi->tanggal->format('Y-m-d') . ' ' . $b->sesi->jam_mulai)
             ->values();
 
-        // Riwayat latihan (hadir, no_show, batal) dengan filter semua / bulan_ini
-        $filterRiwayat = $request->query('riwayat', 'semua');
-        $riwayatQuery = Booking::with(['sesi.pelatih'])
-            ->where('user_id', $user->id)
-            ->whereIn('status', ['hadir', 'no_show', 'batal'])
-            ->orderByDesc('id');
+        // Daftar sesi lain yang tersedia sebagai pilihan tujuan reschedule
+        $sesiSudahDibookingIds = Booking::where('user_id', $user->id)
+            ->whereIn('status', ['terdaftar', 'menunggu_konfirmasi', 'waitlist', 'hadir'])
+            ->pluck('sesi_id');
 
-        if ($filterRiwayat === 'bulan_ini') {
+        $sesiTujuanReschedule = Sesi::with('pelatih')
+            ->withCount([
+                'booking as terisi_count' => fn ($q) => $q->whereIn('status', ['terdaftar', 'hadir', 'menunggu_konfirmasi']),
+            ])
+            ->where('status', 'aktif')
+            ->whereDate('tanggal', '>=', now()->toDateString())
+            ->whereNotIn('id', $sesiSudahDibookingIds)
+            ->orderBy('tanggal')
+            ->orderBy('jam_mulai')
+            ->get()
+            ->filter(fn (Sesi $s) => $s->waktuMulai()->gt(now()) && $s->terisi_count < $s->kapasitas)
+            ->values();
+
+        // Riwayat latihan (hadir, no_show, batal) dengan filter semua / hadir / bulan_ini (FR-12)
+        $filterRiwayat = $request->query('riwayat', 'semua');
+        if (!in_array($filterRiwayat, ['semua', 'hadir', 'bulan_ini'])) {
+            $filterRiwayat = 'semua';
+        }
+
+        $riwayatQuery = Booking::with(['sesi.pelatih', 'kehadiran'])
+            ->where('user_id', $user->id)
+            ->whereIn('status', ['hadir', 'no_show', 'batal']);
+
+        if ($filterRiwayat === 'hadir') {
+            $riwayatQuery->where('status', 'hadir');
+        } elseif ($filterRiwayat === 'bulan_ini') {
             $riwayatQuery->whereHas('sesi', function ($q) {
                 $q->whereYear('tanggal', now()->year)
                   ->whereMonth('tanggal', now()->month);
             });
         }
 
-        $riwayatLatihan = $riwayatQuery->get();
+        $riwayatLatihan = $riwayatQuery->get()
+            ->sortByDesc(fn (Booking $b) => $b->sesi->tanggal->format('Y-m-d') . ' ' . $b->sesi->jam_mulai . '-' . str_pad((string) $b->id, 8, '0', STR_PAD_LEFT))
+            ->values();
 
         // Ambil jenis log_kuota terakhir per booking (untuk bedakan batal dikembalikan vs hangus)
         $logPerBooking = LogKuota::whereIn('booking_id', $riwayatLatihan->pluck('id'))
@@ -93,6 +118,7 @@ class BookingController extends Controller
             'ringkasan',
             'kehadiranTotal',
             'bookingMendatang',
+            'sesiTujuanReschedule',
             'riwayatLatihan',
             'logPerBooking',
             'filterRiwayat',
@@ -131,6 +157,62 @@ class BookingController extends Controller
                 ->with('success', "Berhasil masuk daftar tunggu (Waitlist #{$booking->nomor_antrean}). Kami akan mengirim email jika ada slot kosong.");
         } catch (RuntimeException $e) {
             return redirect()->back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function batalkan(Request $request, Booking $booking, BookingService $bookingService)
+    {
+        try {
+            $hasil = $bookingService->batalkan($request->user(), $booking);
+
+            if ($hasil['kuota_dikembalikan'] === null) {
+                $pesan = 'Anda telah keluar dari daftar tunggu sesi tersebut.';
+            } elseif ($hasil['kuota_dikembalikan']) {
+                $pesan = 'Booking berhasil dibatalkan. Kuota Anda telah dikembalikan.';
+            } else {
+                $pesan = 'Booking dibatalkan kurang dari 3 jam sebelum sesi, sehingga kuota hangus.';
+            }
+
+            return redirect()->route('member.booking')->with('success', $pesan);
+        } catch (RuntimeException $e) {
+            return redirect()->route('member.booking')->with('error', $e->getMessage());
+        }
+    }
+
+    public function reschedule(Request $request, Booking $booking, BookingService $bookingService)
+    {
+        $validated = $request->validate([
+            'sesi_tujuan_id' => ['required', 'exists:sesi,id'],
+        ], [
+            'sesi_tujuan_id.required' => 'Pilih sesi tujuan reschedule terlebih dahulu.',
+            'sesi_tujuan_id.exists' => 'Sesi tujuan tidak ditemukan.',
+        ]);
+
+        $sesiTujuan = Sesi::findOrFail($validated['sesi_tujuan_id']);
+
+        try {
+            $bookingService->reschedule($request->user(), $booking, $sesiTujuan);
+
+            return redirect()->route('member.booking')->with(
+                'success',
+                'Reschedule berhasil! Jadwal dipindahkan ke '
+                . $sesiTujuan->tanggal->translatedFormat('j M Y') . ' pukul '
+                . substr($sesiTujuan->jam_mulai, 0, 5) . ' WIB tanpa tambahan kuota.'
+            );
+        } catch (RuntimeException $e) {
+            return redirect()->route('member.booking')->with('error', $e->getMessage());
+        }
+    }
+
+    public function konfirmasiWaitlist(Request $request, Booking $booking, BookingService $bookingService)
+    {
+        try {
+            $hasil = $bookingService->konfirmasiWaitlist($request->user(), $booking);
+
+            return redirect()->route('member.booking')
+                ->with('success', 'Slot waitlist berhasil dikonfirmasi! Tiket check-in QR Anda: ' . $hasil->kode_qr);
+        } catch (RuntimeException $e) {
+            return redirect()->route('member.booking')->with('error', $e->getMessage());
         }
     }
 }

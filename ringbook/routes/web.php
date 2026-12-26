@@ -12,11 +12,13 @@
  */
 
 use App\Http\Controllers\Admin\LanggananController;
+use App\Http\Controllers\Admin\LaporanController;
 use App\Http\Controllers\Admin\PaketController;
 use App\Http\Controllers\Admin\SesiController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\Member\BookingController as MemberBookingController;
 use App\Http\Controllers\Member\JadwalController as MemberJadwalController;
+use App\Http\Controllers\Pelatih\CheckInController as PelatihCheckInController;
 use Illuminate\Support\Facades\Route;
 
 // ══════════════════════════════════════════
@@ -53,15 +55,19 @@ Route::middleware(['auth', 'cek.role:member'])->prefix('member')->group(function
     Route::get('/booking', [MemberBookingController::class, 'index'])->name('member.booking');
     Route::post('/sesi/{sesi}/reservasi', [MemberBookingController::class, 'reservasi'])->name('member.sesi.reservasi');
     Route::post('/sesi/{sesi}/waitlist', [MemberBookingController::class, 'masukWaitlist'])->name('member.sesi.waitlist');
+    Route::post('/booking/{booking}/batalkan', [MemberBookingController::class, 'batalkan'])->name('member.booking.batalkan');
+    Route::post('/booking/{booking}/reschedule', [MemberBookingController::class, 'reschedule'])->name('member.booking.reschedule');
+    Route::post('/booking/{booking}/konfirmasi', [MemberBookingController::class, 'konfirmasiWaitlist'])->name('member.booking.konfirmasi');
 });
 
 // ══════════════════════════════════════════
 //  PELATIH
 // ══════════════════════════════════════════
 Route::middleware(['auth', 'cek.role:pelatih'])->prefix('pelatih')->group(function () {
-    Route::get('/sesi', function () {
-        return view('pelatih.sesi');
-    })->name('pelatih.sesi');
+    Route::get('/sesi', [PelatihCheckInController::class, 'index'])->name('pelatih.sesi');
+    Route::get('/jadwal', [PelatihCheckInController::class, 'jadwal'])->name('pelatih.jadwal');
+    Route::post('/checkin/qr', [PelatihCheckInController::class, 'scanQr'])->name('pelatih.checkin.qr');
+    Route::post('/booking/{booking}/hadir', [PelatihCheckInController::class, 'checkInManual'])->name('pelatih.booking.hadir');
 });
 
 // ══════════════════════════════════════════
@@ -85,8 +91,6 @@ Route::middleware(['auth', 'cek.role:admin'])->prefix('admin')->group(function (
     Route::put('/sesi/{sesi}', [SesiController::class, 'update'])->name('admin.sesi.update');
     Route::patch('/sesi/{sesi}/batalkan', [SesiController::class, 'batalkan'])->name('admin.sesi.batalkan');
 
-    // Laporan (FR-14 — Tahap 8)
-    Route::get('/laporan', function () {
-        return view('admin.laporan');
-    })->name('admin.laporan');
+    // Laporan kehadiran, keterisian, dan langganan segera berakhir (FR-14)
+    Route::get('/laporan', [LaporanController::class, 'index'])->name('admin.laporan');
 });

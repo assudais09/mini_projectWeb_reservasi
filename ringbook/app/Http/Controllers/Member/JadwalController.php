@@ -36,7 +36,8 @@ class JadwalController extends Controller
 
         // Hitung jumlah sesi aktif tiap hari di minggu ini untuk indikator kalender
         $jumlahSesiPerHari = Sesi::where('status', 'aktif')
-            ->whereBetween('tanggal', [$awalMinggu->toDateString(), $akhirMinggu->toDateString()])
+            ->whereDate('tanggal', '>=', $awalMinggu->toDateString())
+            ->whereDate('tanggal', '<=', $akhirMinggu->toDateString())
             ->selectRaw('DATE(tanggal) as tgl, COUNT(*) as total')
             ->groupBy('tgl')
             ->pluck('total', 'tgl');
